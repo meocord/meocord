@@ -28,7 +28,7 @@ import { Logger } from '@src/common/logger.js'
 import { respond, responseOf } from '@src/common/response/response-state.js'
 import { setPresenter } from '@src/common/response/presenter.js'
 import { type ResponsePresenter } from '@src/interface/index.js'
-import { createModalFields, createMockInteraction, createMockMessage } from '@src/testing/index.js'
+import { createDiscordError, createModalFields, createMockInteraction, createMockMessage } from '@src/testing/index.js'
 import { forgetStrictMocks, useStrictMocks } from '@src/testing/strict-mocks.js'
 
 const { Ephemeral, IsComponentsV2 } = MessageFlags
@@ -280,12 +280,138 @@ describe("an error view's files added to a private Components V2 message", () =>
       flags: IsComponentsV2 | Ephemeral,
     })
     const interaction = on(message)
-    await interaction.deferUpdate()
+    await respond(interaction).acknowledge()
 
     await respond(interaction).error(new Error('x'), { message: 'Broken.' })
 
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('1 files beside the 10 the message keeps'))
+    expect(interaction.followUp).not.toHaveBeenCalled()
     expect(mediaOf(await interaction.fetchReply())).toEqual(Array.from({ length: 10 }, () => expect.objectContaining({ loading_state: 2 })))
+  })
+})
+
+describe("an error view's files sent as a message of their own", () => {
+  /** A private message of 10 embeds, too full to add an error to, whose embeds show the uploads `names`. */
+  const full = (names: string[]) =>
+    posted({
+      embeds: Array.from({ length: 10 }, (_, index) => new EmbedBuilder().setDescription('card').setImage(names[index] ? `attachment://${names[index]}` : null)),
+      files: names.map(name => png(name)),
+      flags: Ephemeral,
+    })
+  /** Discord's error for a request whose files are too large. */
+  const ENTITY_TOO_LARGE = 40005
+  /** A presenter whose error view alone carries a file. */
+  const errorFile: ResponsePresenter = { loading: () => ({ text: 'Working' }), error: withFiles.error }
+  /** What a call's follow-up sent, as discord.js received it. */
+  const followUpOf = (interaction: ButtonInteraction) => vi.mocked(interaction.followUp).mock.calls.at(-1)![0] as { files?: { name: string }[]; attachments?: unknown }
+
+  it("follows up with a file named like an upload of the message it doesn't fit, without a warning", async () => {
+    const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    const interaction = on(await full(['error.png']), 'button', errorFile)
+    await respond(interaction).lock()
+
+    await respond(interaction).error(new Error('x'), { message: 'Broken.' })
+
+    expect(followUpOf(interaction).files?.map(file => file.name)).toEqual(['error.png'])
+    expect(followUpOf(interaction)).not.toHaveProperty('attachments')
+    expect(warn).not.toHaveBeenCalled()
+  })
+
+  it("follows up with its file beside the 10 uploads of the message it doesn't fit, without a warning", async () => {
+    const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    const interaction = on(await full(Array.from({ length: 10 }, (_, index) => `${index}.png`)), 'button', errorFile)
+    await respond(interaction).lock()
+
+    await respond(interaction).error(new Error('x'), { message: 'Broken.' })
+
+    expect(followUpOf(interaction).files?.map(file => file.name)).toEqual(['error.png'])
+    expect(warn).not.toHaveBeenCalled()
+  })
+
+  /** Discord's error for an interaction something else already answered. */
+  const ALREADY_ACKNOWLEDGED = 40060
+  /** errorFile, drawing its error view asynchronously, which MeoCord fills a private deferral with. */
+  const drawnLater: ResponsePresenter = { loading: errorFile.loading, error: async (context, presented) => errorFile.error(context, presented) }
+  // Each answer that sends the error as a message of its own, on a private message whose upload is named like its file
+  it.each([
+    { answer: 'a private reply to an unanswered click', kind: 'button', sends: 'reply' },
+    { answer: 'a follow-up after a raw deferUpdate()', kind: 'button', sends: 'followUp', before: (i: ButtonInteraction) => i.deferUpdate() },
+    { answer: 'a follow-up after a raw update()', kind: 'button', sends: 'followUp', before: (i: ButtonInteraction) => i.update({}) },
+    { answer: "a follow-up after the update that puts a pick's menu back", kind: 'select menu', sends: 'followUp' },
+    { answer: 'the private deferral made for a presenter that draws it asynchronously', kind: 'button', sends: 'editReply', presenter: drawnLater },
+    {
+      answer: 'a follow-up after delete()',
+      kind: 'button',
+      sends: 'followUp',
+      before: async (i: ButtonInteraction) => {
+        await respond(i).acknowledge()
+        await respond(i).delete()
+      },
+    },
+    {
+      answer: 'a follow-up after Discord refuses the reply as answered elsewhere',
+      kind: 'button',
+      sends: 'followUp',
+      before: (i: ButtonInteraction) => void vi.mocked(i.reply).mockRejectedValueOnce(createDiscordError(ALREADY_ACKNOWLEDGED)),
+    },
+  ] satisfies { answer: string; kind: keyof typeof ON_MESSAGE; sends: 'reply' | 'followUp' | 'editReply'; before?: (i: ButtonInteraction) => unknown; presenter?: ResponsePresenter }[])(
+    'sends $answer with its file, without a warning',
+    async ({ kind, sends, before, presenter = errorFile }: { kind: keyof typeof ON_MESSAGE; sends: 'reply' | 'followUp' | 'editReply'; before?: (i: ButtonInteraction) => unknown; presenter?: ResponsePresenter }) => {
+      const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+      const message = await posted({ components: [gallery('error.png')], files: [png('error.png')], flags: IsComponentsV2 | Ephemeral })
+      const interaction = on(message, kind, presenter)
+      await before?.(interaction)
+
+      await respond(interaction).error(new Error('x'), { message: 'Broken.' })
+
+      const sent = vi.mocked(interaction[sends]).mock.calls.at(-1)![0] as { files?: { name: string }[] }
+      expect(sent.files?.map(file => file.name)).toEqual(['error.png'])
+      expect(warn).not.toHaveBeenCalled()
+    },
+  )
+
+  it('adds an error to a private message without its file named like an upload there, warning once', async () => {
+    const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    const message = await posted({ components: [gallery('error.png')], files: [png('error.png')], flags: IsComponentsV2 | Ephemeral })
+    const [before] = mediaOf(message)
+    const interaction = on(message)
+    await respond(interaction).acknowledge()
+
+    await respond(interaction).error(new Error('x'), { message: 'Broken.' })
+
+    expect(warn.mock.calls).toEqual([[expect.stringContaining('is sent without its files: error.png is named like a file the message keeps')]])
+    expect(firstEdit(interaction)).not.toHaveProperty('files')
+    expect(mediaOf(await interaction.fetchReply())).toEqual([expect.objectContaining({ attachment_id: before.attachment_id, loading_state: 2 })])
+    expect(interaction.followUp).not.toHaveBeenCalled()
+  })
+
+  it("doesn't send again an addition that left its files out when Discord refuses it as too large", async () => {
+    const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined)
+    const message = await posted({ components: [gallery('error.png')], files: [png('error.png')], flags: IsComponentsV2 | Ephemeral })
+    const interaction = on(message)
+    await respond(interaction).acknowledge()
+    vi.mocked(interaction.editReply).mockRejectedValueOnce(createDiscordError(ENTITY_TOO_LARGE))
+
+    await respond(interaction).error(new Error('x'), { message: 'Broken.' })
+
+    expect(vi.mocked(interaction.editReply).mock.calls).toHaveLength(1)
+    expect(warn.mock.calls).toEqual([[expect.stringContaining('error.png is named like a file the message keeps')]])
+  })
+
+  it('adds an error to a private message again without its file when Discord refuses it as too large', async () => {
+    const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    const message = await posted({ components: [gallery()], files: [png()], flags: IsComponentsV2 | Ephemeral })
+    const interaction = on(message)
+    await respond(interaction).acknowledge()
+    vi.mocked(interaction.editReply).mockRejectedValueOnce(createDiscordError(ENTITY_TOO_LARGE))
+
+    await respond(interaction).error(new Error('x'), { message: 'Broken.' })
+
+    const edits = vi.mocked(interaction.editReply).mock.calls.map(([edit]) => (edit as { files?: { name: string }[] }).files?.map(file => file.name))
+    expect(edits).toEqual([['error.png'], undefined])
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Discord refused them as too large'))
+    expect(interaction.followUp).not.toHaveBeenCalled()
   })
 })
 
