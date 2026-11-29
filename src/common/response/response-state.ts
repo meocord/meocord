@@ -39,6 +39,7 @@ import {
   attachmentsOf,
   DEFAULT_ATTACHMENT_SIZE_LIMIT,
   defaultPresenter,
+  filesProblem,
   isTooLarge,
   presentedMessage,
   presenterFor,
@@ -264,6 +265,16 @@ function droppedByV2(body: Body): ('content' | 'embeds')[] {
 }
 
 interface Snapshot { components: Record<string, unknown>[]; embeds: APIEmbed[] }
+
+/**
+ * An error's view for where it goes. `fresh()` is sent as a message of its own, or into a deferral, which keeps no
+ * uploads. `added()` is added to the component's message, checked against the uploads it keeps, with `dropped` saying
+ * why its files are left out, for a warning once it is sent.
+ */
+interface ErrorViews {
+  fresh: () => ResponseView
+  added: () => { view: ResponseView; dropped?: string }
+}
 
 /**
  * Whether a message was edited after MeoCord's own edit at `ours`: only a later stamp says so. A message with no
@@ -1600,9 +1611,26 @@ export class InteractionResponse implements ResponseState {
 
   /** A view Discord takes, its files dropped with a warning when it would refuse them; `kept` attachments stay beside them. */
   private sendable(view: ResponseView, kept: readonly ListedUpload[] = []): ResponseView {
+    return withSendableFiles(view, { kept, sizeLimit: this.sizeLimit() }, problem => this.warnFilesDropped(problem))
+  }
+
+  /** The largest file the interaction takes, in bytes. */
+  private sizeLimit(): number {
     const limit = (this.interaction as { attachmentSizeLimit?: unknown }).attachmentSizeLimit
-    const sizeLimit = typeof limit === 'number' && limit > 0 ? limit : DEFAULT_ATTACHMENT_SIZE_LIMIT
-    return withSendableFiles(view, { kept, sizeLimit }, problem => this.warnFilesDropped(problem))
+    return typeof limit === 'number' && limit > 0 ? limit : DEFAULT_ATTACHMENT_SIZE_LIMIT
+  }
+
+  /**
+   * An error's `view`, sendable as it is, for each place it may go: only the one added to the component's message
+   * sits beside that message's uploads, which its files may clash with or push past Discord's 10.
+   */
+  private errorViews(view: ResponseView): ErrorViews {
+    let added: ReturnType<ErrorViews['added']> | undefined
+    const besideKept = () => {
+      const dropped = filesProblem(view, { kept: this.keptBeside(), sizeLimit: this.sizeLimit() })
+      return dropped ? { view: withoutFiles(view), dropped } : { view }
+    }
+    return { fresh: () => view, added: () => (added ??= besideKept()) }
   }
 
   /** Warns that a view goes without its files, and why. */
@@ -1622,6 +1650,23 @@ export class InteractionResponse implements ResponseState {
       if (!view.files?.length || !isTooLarge(error)) throw error
       this.warnFilesDropped(REFUSED_AS_TOO_LARGE)
       await send(withoutFiles(view))
+    }
+  }
+
+  /**
+   * Sends an error's views with `send`, and again without their files should Discord refuse the one it sent as too
+   * large, as {@link withFilesFallback} does for one view; a view sent without files is not sent again.
+   */
+  private async withViewsFilesFallback(views: ErrorViews, send: (views: ErrorViews) => Promise<void>): Promise<void> {
+    // The view last asked for is the one sent: each answer asks for the view it sends just before sending it
+    let sent: ResponseView | undefined
+    const asked = (view: ResponseView) => (sent = view)
+    try {
+      await send({ fresh: () => asked(views.fresh()), added: () => ({ ...views.added(), view: asked(views.added().view) }) })
+    } catch (error) {
+      if (!sent?.files?.length || !isTooLarge(error)) throw error
+      this.warnFilesDropped(REFUSED_AS_TOO_LARGE)
+      await send({ fresh: () => withoutFiles(views.fresh()), added: () => ({ view: withoutFiles(views.added().view) }) })
     }
   }
 
@@ -1656,7 +1701,7 @@ export class InteractionResponse implements ResponseState {
     // the caller, which reports it as the call's fault rather than passing it for a refusal
     const { view, failure, gone, reset } = await this.drawnView(error, message, theme)
     // Its refusal already logged, an interaction Discord no longer knows is not answered again
-    if (!gone) await this.deliverError(view, visibility, ifUnanswered, reset)
+    if (!gone) await this.deliverError(this.errorViews(view), visibility, ifUnanswered, reset)
     if (failure !== undefined) throw failure
   }
 
@@ -1665,14 +1710,14 @@ export class InteractionResponse implements ResponseState {
    * pick nothing has answered is first answered with the update that puts its menu back, unless `reset` says that was
    * done already, and the view then follows up.
    */
-  private async deliverError(view: ResponseView, visibility: 'reply' | 'private', ifUnanswered: boolean, reset = false): Promise<void> {
+  private async deliverError(views: ErrorViews, visibility: 'reply' | 'private', ifUnanswered: boolean, reset = false): Promise<void> {
     try {
       this.sync()
       if (!reset && this.phase === 'unanswered' && this.interaction.isAnySelectMenu()) {
         await this.resetPick()
         reset = true
       }
-      await this.withFilesFallback(view, shown => this.presentError(shown, visibility, { ifUnanswered, reset }))
+      await this.withViewsFilesFallback(views, shown => this.presentError(shown, visibility, { ifUnanswered, reset }))
     } catch (deliveryError) {
       if (errorCode(deliveryError) !== ALREADY_ACKNOWLEDGED) {
         logFailedSend(logger, 'deliver the error reply', deliveryError)
@@ -1683,7 +1728,7 @@ export class InteractionResponse implements ResponseState {
       this.answeredElsewhere()
       if (ifUnanswered) return
       try {
-        await this.withFilesFallback(view, async shown => void (await this.followUpNow(this.privateError(shown))))
+        await this.withFilesFallback(views.fresh(), async shown => void (await this.followUpNow(this.privateError(shown))))
       } catch (retryError) {
         logFailedSend(logger, 'deliver the error reply', retryError)
       }
@@ -1712,7 +1757,7 @@ export class InteractionResponse implements ResponseState {
     const generic = () => textFor(this.interaction, { key: 'meocord.fallback.error' })
     const presented = { message: presentedMessage(message, TEXT_LIMITS[context.mode], generic), error, tone } as const
     const ready = (view: ResponseView) => {
-      const sendable = this.sendable(themedView(view, theme), this.keptBeside())
+      const sendable = this.sendable(themedView(view, theme))
       // Rendered once here, so a view MeoCord cannot render fails before anything is sent
       this.render(sendable, this.newMessageV2())
       return sendable
@@ -1825,24 +1870,24 @@ export class InteractionResponse implements ResponseState {
   }
 
   private async presentError(
-    view: ResponseView,
+    views: ErrorViews,
     visibility: 'reply' | 'private',
     { ifUnanswered = false, reset = false }: { ifUnanswered?: boolean; reset?: boolean } = {},
   ): Promise<void> {
     this.sync()
     // The private deferral made for a drawn view is that view's reply
     if (this.privateDeferral && this.phase === 'deferred') {
-      await this.editMessage(this.render(view, this.newMessageV2()))
+      await this.editMessage(this.render(views.fresh(), this.newMessageV2()))
       this.privateDeferral = false
       return
     }
     // A pick answered with the update that put its menu back is told privately
     if (reset) {
-      await this.followUpNow(this.privateError(view))
+      await this.followUpNow(this.privateError(views.fresh()))
       return
     }
     if (this.phase === 'unanswered') {
-      await this.reply(toBody(this.privateError(view)))
+      await this.reply(toBody(this.privateError(views.fresh())))
       return
     }
     // Answered meanwhile, as by a collector while the theme was looked up: an answer only for an unanswered one is moot
@@ -1851,17 +1896,17 @@ export class InteractionResponse implements ResponseState {
     // A command answers with its own reply; a modal leaves no message to edit, so its error follows up too
     if (answersWithOwnMessage(this.interaction) || this.modalShown) {
       if (this.phase === 'deferred' && visibility === 'reply') {
-        await this.editMessage(this.render(view, this.newMessageV2()))
+        await this.editMessage(this.render(views.fresh(), this.newMessageV2()))
         return
       }
       // A private follow-up edits a private deferral into it, and replaces a public one
-      await this.followUpNow(this.privateError(view))
+      await this.followUpNow(this.privateError(views.fresh()))
       return
     }
 
     // A deleted message has nothing to add the error to or put back: the error follows up, and is the answer
     if (this.answer.kind === 'deleted') {
-      await this.followUpNow(this.privateError(view))
+      await this.followUpNow(this.privateError(views.fresh()))
       return
     }
     // The message the component is on: whether it is private does not change with edits.
@@ -1869,8 +1914,10 @@ export class InteractionResponse implements ResponseState {
     // Added to only while that message is the answer: any other answer, made elsewhere or by the app, may be a reply,
     // which an edit would replace
     if (this.answerIsMessage() && current?.flags?.has(MessageFlags.Ephemeral)) {
-      const appended = this.appendError(current, view)
+      const added = views.added()
+      const appended = this.appendError(current, added.view)
       if (this.fits(appended)) {
+        if (added.dropped) this.warnFilesDropped(added.dropped)
         await this.editMessage(appended)
         return
       }
@@ -1878,7 +1925,7 @@ export class InteractionResponse implements ResponseState {
     await this.restore()
     // A pick this state deferred, and since edited by nothing, not even a restore, still shows in its menu
     if (this.phase === 'deferred' && this.answerIsMessage() && this.interaction.isAnySelectMenu()) await this.resetDeferredPick()
-    await this.followUpNow(this.privateError(view))
+    await this.followUpNow(this.privateError(views.fresh()))
   }
 
   /**
