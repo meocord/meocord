@@ -48,6 +48,7 @@ import {
   renderEmbed,
   withoutFiles,
   TEXT_LIMITS,
+  viewModeFor,
   withSendableFiles,
 } from '@src/common/response/presenter.js'
 import {
@@ -266,14 +267,18 @@ function droppedByV2(body: Body): ('content' | 'embeds')[] {
 
 interface Snapshot { components: Record<string, unknown>[]; embeds: APIEmbed[] }
 
+/** An error's view as drawn: MeoCord's own in place of a presenter that failed, with the failure. */
+interface DrawnError { view: ResponseView; failure?: unknown; gone?: boolean; reset?: boolean }
+
 /**
- * An error's view for where it goes. `fresh()` is sent as a message of its own, or into a deferral, which keeps no
- * uploads. `added()` is added to the component's message, checked against the uploads it keeps, with `dropped` saying
- * why its files are left out, for a warning once it is sent.
+ * An error's view for where it goes, drawn once for each form. `fresh()` is sent as a message of its own, or into a
+ * deferral, which keeps no uploads, in the form `v2` names. `added()` is added to the component's message, in that
+ * message's form, and checked against the uploads it keeps, with `dropped` saying why its files are left out, for a
+ * warning once it is sent.
  */
 interface ErrorViews {
-  fresh: () => ResponseView
-  added: () => { view: ResponseView; dropped?: string }
+  fresh: (v2: boolean) => Promise<ResponseView>
+  added: () => Promise<{ view: ResponseView; dropped?: string }>
 }
 
 /**
@@ -466,8 +471,8 @@ export interface ResponseState {
    * After `@Defer` locked a message, omitting `components` puts back its components as they were
    * before the lock, and omitting `embeds` drops the loading view; `components: []` clears them.
    *
-   * A Components V2 message carries only components: an answer to one, such as a V2 reply, is sent without `content`
-   * and `embeds`, and a warning names what was dropped.
+   * A Components V2 message carries only components: an answer to one, such as a V2 reply or MeoCord's V2 error, is
+   * sent without `content` and `embeds`, and a warning names what was dropped.
    *
    * An edit keeps the files the message shows: its media and embed images that point at the message's own uploads go
    * out as `attachment://<filename>`, and one that adds `files` without `attachments` lists the uploads it shows, so they
@@ -551,6 +556,9 @@ export interface ResponseState {
    *   that sets no field.
    *
    * A `UserError` shows its own message, privately, unless `options` say otherwise.
+   *
+   * The error added to a message takes that message's form. Every other one is a Components V2 container when the
+   * component's message is one or the app sets `@MeoCord({ viewMode: 'v2' })`, and an embed otherwise.
    *
    * @param error - The error, handed to the presenter so it can style it by kind.
    * @param options - What the user is told, and who sees it.
@@ -647,9 +655,15 @@ export class InteractionResponse implements ResponseState {
   #followsV2 = false
   /**
    * Whether the original response may hold content or embeds: the component's message as it shows, or the reply once
-   * one is sent. A deferral holds none until something is sent into it, so its Components V2 edit clears nothing.
+   * one is sent. A deferral holds none until something is sent into it, so its Components V2 edit clears nothing
+   * unless {@link #deferralUnfilled} says otherwise.
    */
   #originalHoldsText = false
+  /**
+   * Whether the reply is a deferral no edit of MeoCord's has filled. The app may have sent into it unseen: its
+   * `editReply()` still in flight, or an edit of the message itself, which discord.js doesn't record.
+   */
+  #deferralUnfilled = false
   /**
    * Set once this state answers with `update` or `deferUpdate`, which makes the original response the message the
    * component is on.
@@ -761,6 +775,7 @@ export class InteractionResponse implements ResponseState {
     this.v2 = false
     this.#replyFormatUnread = this.interaction.replied
     this.#originalHoldsText = this.interaction.replied
+    this.#deferralUnfilled = !this.interaction.replied
   }
 
   /** Makes a Discord call, recorded as it is made so the order stays as issued, and marked with its error if it rejects. */
@@ -896,6 +911,7 @@ export class InteractionResponse implements ResponseState {
       if (answersWithOwnMessage(this.interaction)) {
         const flags = this.flagsFor('deferReply', ephemeral ? MessageFlags.Ephemeral : 0)
         await this.call('deferReply', { flags }, () => this.interaction.deferReply({ flags }))
+        this.#deferralUnfilled = true
       } else if ('deferUpdate' in this.interaction) {
         const target = this.interaction
         await this.call('deferUpdate', undefined, () => target.deferUpdate())
@@ -1536,7 +1552,9 @@ export class InteractionResponse implements ResponseState {
     const flags = this.flagsFor('edit', body.flags, v2) | this.keptFlags(body)
     const nowV2 = hasComponentsV2(flags)
     const shown = this.withAttachments(this.forMode(body, nowV2))
-    const sent = { ...shown, ...clearedForV2(v2, nowV2, held), flags }
+    // What a deferral holds by now can't be known, so under viewMode 'v2' the container that fills it always clears it
+    const unknown = answer.kind === 'original' && this.#deferralUnfilled && viewModeFor(this.interaction.client) === 'v2'
+    const sent = { ...shown, ...clearedForV2(v2 && !unknown, nowV2, held || unknown), flags }
     // A Components V2 message holds no content or embeds; any other keeps what it held and gains what the edit sends
     const holds = !nowV2 && (held || sendsText(shown))
     if (answer.kind === 'followUp') {
@@ -1557,6 +1575,7 @@ export class InteractionResponse implements ResponseState {
       this.lastMessage = await this.call('message.edit', sent, () => message.edit(sent as never))
     }
     this.phase = 'replied'
+    if (answer.kind === 'original') this.#deferralUnfilled = false
     // When MeoCord last edited the locked message, for a restore to tell whether something else edited it since
     if (this.lockEntry && !answersWithOwnMessage(this.interaction)) {
       this.lockEntry.editedAt = this.lastMessage?.editedTimestamp ?? undefined
@@ -1596,9 +1615,12 @@ export class InteractionResponse implements ResponseState {
     return rest
   }
 
-  /** Whether a message MeoCord starts is Components V2: as the answer is, or as the component's message it follows. */
+  /**
+   * Whether a message MeoCord starts is Components V2: as the answer is, as the component's message it follows, or as
+   * `viewMode` asks.
+   */
   private newMessageV2(): boolean {
-    return this.v2 || this.#followsV2
+    return this.v2 || this.#followsV2 || viewModeFor(this.interaction.client) === 'v2'
   }
 
   private render(view: ResponseView, v2: boolean): Body {
@@ -1621,16 +1643,17 @@ export class InteractionResponse implements ResponseState {
   }
 
   /**
-   * An error's `view`, sendable as it is, for each place it may go: only the one added to the component's message
-   * sits beside that message's uploads, which its files may clash with or push past Discord's 10.
+   * An error's views, each sendable as `draw` gives it, for each place they may go: only the one added to the
+   * component's message sits beside that message's uploads, which its files may clash with or push past Discord's 10.
    */
-  private errorViews(view: ResponseView): ErrorViews {
+  private errorViews(draw: (v2: boolean) => Promise<DrawnError>): ErrorViews {
     let added: ReturnType<ErrorViews['added']> | undefined
-    const besideKept = () => {
+    const besideKept = async () => {
+      const { view } = await draw(this.v2)
       const dropped = filesProblem(view, { kept: this.keptBeside(), sizeLimit: this.sizeLimit() })
       return dropped ? { view: withoutFiles(view), dropped } : { view }
     }
-    return { fresh: () => view, added: () => (added ??= besideKept()) }
+    return { fresh: async v2 => (await draw(v2)).view, added: () => (added ??= besideKept()) }
   }
 
   /** Warns that a view goes without its files, and why. */
@@ -1660,13 +1683,22 @@ export class InteractionResponse implements ResponseState {
   private async withViewsFilesFallback(views: ErrorViews, send: (views: ErrorViews) => Promise<void>): Promise<void> {
     // The view last asked for is the one sent: each answer asks for the view it sends just before sending it
     let sent: ResponseView | undefined
-    const asked = (view: ResponseView) => (sent = view)
     try {
-      await send({ fresh: () => asked(views.fresh()), added: () => ({ ...views.added(), view: asked(views.added().view) }) })
+      await send({
+        fresh: async v2 => (sent = await views.fresh(v2)),
+        added: async () => {
+          const added = await views.added()
+          sent = added.view
+          return added
+        },
+      })
     } catch (error) {
       if (!sent?.files?.length || !isTooLarge(error)) throw error
       this.warnFilesDropped(REFUSED_AS_TOO_LARGE)
-      await send({ fresh: () => withoutFiles(views.fresh()), added: () => ({ view: withoutFiles(views.added().view) }) })
+      await send({
+        fresh: async v2 => withoutFiles(await views.fresh(v2)),
+        added: async () => ({ view: withoutFiles((await views.added()).view) }),
+      })
     }
   }
 
@@ -1697,12 +1729,22 @@ export class InteractionResponse implements ResponseState {
     const own = error instanceof UserError
     const { message = own ? error.message : textFor(this.interaction, { key: 'meocord.fallback.error' }), visibility = own ? 'private' : 'reply' } = options
     const theme = await this.answerTheme(visibility === 'private')
-    // Drawn before anything is sent; a presenter that fails is answered for with MeoCord's own view, then thrown to
-    // the caller, which reports it as the call's fault rather than passing it for a refusal
-    const { view, failure, gone, reset } = await this.drawnView(error, message, theme)
+    // Drawn before anything is sent, for the form of where it goes, and again only should it go elsewhere; a presenter
+    // that fails is answered for with MeoCord's own view, then thrown to the caller, which reports it as the call's
+    // fault rather than passing it for a refusal
+    const drawn = new Map<boolean, Promise<DrawnError>>()
+    const draw = (v2: boolean): Promise<DrawnError> => {
+      let view = drawn.get(v2)
+      if (!view) drawn.set(v2, (view = this.drawnView(error, message, theme, v2)))
+      return view
+    }
+    const { gone, reset } = await draw(this.plannedErrorV2())
     // Its refusal already logged, an interaction Discord no longer knows is not answered again
-    if (!gone) await this.deliverError(this.errorViews(view), visibility, ifUnanswered, reset)
-    if (failure !== undefined) throw failure
+    if (!gone) await this.deliverError(this.errorViews(draw), visibility, ifUnanswered, reset)
+    for (const view of drawn.values()) {
+      const { failure } = await view
+      if (failure !== undefined) throw failure
+    }
   }
 
   /**
@@ -1728,7 +1770,8 @@ export class InteractionResponse implements ResponseState {
       this.answeredElsewhere()
       if (ifUnanswered) return
       try {
-        await this.withFilesFallback(views.fresh(), async shown => void (await this.followUpNow(this.privateError(shown))))
+        const fresh = this.newMessageV2()
+        await this.withViewsFilesFallback(views, async shown => void (await this.followUpNow(this.privateError(await shown.fresh(fresh), fresh))))
       } catch (retryError) {
         logFailedSend(logger, 'deliver the error reply', retryError)
       }
@@ -1740,26 +1783,22 @@ export class InteractionResponse implements ResponseState {
   }
 
   /**
-   * The presenter's error view, drawn and rendered as one step. One it draws asynchronously has the interaction
-   * acknowledged first, so the drawing never misses Discord's three seconds: privately, or a select-menu pick with the
-   * update that puts its menu back, which `reset` reports; `gone` when Discord no longer knows the interaction. Should
-   * the presenter fail, or draw a view MeoCord cannot render, MeoCord's own view takes its place, and the failure is
-   * returned for the caller to report once the user is answered.
+   * The presenter's error view for the form `v2` names, drawn and rendered as one step. One it draws asynchronously has
+   * the interaction acknowledged first, so the drawing never misses Discord's three seconds: privately, or a
+   * select-menu pick with the update that puts its menu back, which `reset` reports; `gone` when Discord no longer
+   * knows the interaction. Should the presenter fail, or draw a view MeoCord cannot render, MeoCord's own view takes
+   * its place, and the failure is returned for the caller to report once the user is answered.
    */
-  private async drawnView(
-    error: unknown,
-    message: string,
-    theme: ResolvedTheme,
-  ): Promise<{ view: ResponseView; failure?: unknown; gone?: boolean; reset?: boolean }> {
+  private async drawnView(error: unknown, message: string, theme: ResolvedTheme, v2: boolean): Promise<DrawnError> {
     const tone = isUserOutcome(error, this.interaction) ? 'warning' : 'danger'
-    const context = this.presenterContext(this.newMessageV2(), theme)
+    const context = this.presenterContext(v2, theme)
     // Fitted to the mode's limit first, so a presenter that writes the message as its text, MeoCord's own included, renders
     const generic = () => textFor(this.interaction, { key: 'meocord.fallback.error' })
     const presented = { message: presentedMessage(message, TEXT_LIMITS[context.mode], generic), error, tone } as const
     const ready = (view: ResponseView) => {
       const sendable = this.sendable(themedView(view, theme))
-      // Rendered once here, so a view MeoCord cannot render fails before anything is sent
-      this.render(sendable, this.newMessageV2())
+      // Rendered once here, in the form it goes in, so a view MeoCord cannot render fails before anything is sent
+      this.render(sendable, v2)
       return sendable
     }
     const fallback = (failure: unknown) => ({ view: ready(defaultPresenter.error(context, presented)), failure })
@@ -1856,6 +1895,7 @@ export class InteractionResponse implements ResponseState {
     try {
       await this.call('deferReply', { flags }, () => this.interaction.deferReply({ flags }))
       this.#originalHoldsText = false
+      this.#deferralUnfilled = true
       this.phase = 'deferred'
       this.privateDeferral = true
     } catch (error) {
@@ -1864,9 +1904,28 @@ export class InteractionResponse implements ResponseState {
     }
   }
 
-  private privateError(view: ResponseView): ResponsePayload {
-    const body = this.render(view, this.newMessageV2())
+  private privateError(view: ResponseView, v2: boolean): ResponsePayload {
+    const body = this.render(view, v2)
     return { ...body, flags: Number(body.flags ?? 0) | MessageFlags.Ephemeral } as ResponsePayload
+  }
+
+  /**
+   * Whether an error would be added to the message the component is on: its private message, while that message is
+   * the answer. Any other answer, made elsewhere or by the app, may be a reply, which an edit would replace.
+   */
+  private addsErrorToMessage(): boolean {
+    if (answersWithOwnMessage(this.interaction) || this.modalShown || this.answer.kind === 'deleted') return false
+    // Whether the message is private does not change with edits
+    const current = 'message' in this.interaction ? (this.interaction.message ?? undefined) : this.message
+    return this.answerIsMessage() && Boolean(current?.flags?.has(MessageFlags.Ephemeral))
+  }
+
+  /**
+   * The form an error's view is first drawn for: the message it would be added to, or a message MeoCord starts. Only
+   * an interaction MeoCord answered on that message adds to it, so a view drawn again never acknowledges it.
+   */
+  private plannedErrorV2(): boolean {
+    return this.addsErrorToMessage() ? this.v2 : this.newMessageV2()
   }
 
   private async presentError(
@@ -1875,19 +1934,21 @@ export class InteractionResponse implements ResponseState {
     { ifUnanswered = false, reset = false }: { ifUnanswered?: boolean; reset?: boolean } = {},
   ): Promise<void> {
     this.sync()
+    // Every answer here but an addition to the component's message is a message MeoCord starts, or a deferral it fills
+    const fresh = this.newMessageV2()
     // The private deferral made for a drawn view is that view's reply
     if (this.privateDeferral && this.phase === 'deferred') {
-      await this.editMessage(this.render(views.fresh(), this.newMessageV2()))
+      await this.editMessage(this.render(await views.fresh(fresh), fresh))
       this.privateDeferral = false
       return
     }
     // A pick answered with the update that put its menu back is told privately
     if (reset) {
-      await this.followUpNow(this.privateError(views.fresh()))
+      await this.followUpNow(this.privateError(await views.fresh(fresh), fresh))
       return
     }
     if (this.phase === 'unanswered') {
-      await this.reply(toBody(this.privateError(views.fresh())))
+      await this.reply(toBody(this.privateError(await views.fresh(fresh), fresh)))
       return
     }
     // Answered meanwhile, as by a collector while the theme was looked up: an answer only for an unanswered one is moot
@@ -1896,25 +1957,23 @@ export class InteractionResponse implements ResponseState {
     // A command answers with its own reply; a modal leaves no message to edit, so its error follows up too
     if (answersWithOwnMessage(this.interaction) || this.modalShown) {
       if (this.phase === 'deferred' && visibility === 'reply') {
-        await this.editMessage(this.render(views.fresh(), this.newMessageV2()))
+        await this.editMessage(this.render(await views.fresh(fresh), fresh))
         return
       }
       // A private follow-up edits a private deferral into it, and replaces a public one
-      await this.followUpNow(this.privateError(views.fresh()))
+      await this.followUpNow(this.privateError(await views.fresh(fresh), fresh))
       return
     }
 
     // A deleted message has nothing to add the error to or put back: the error follows up, and is the answer
     if (this.answer.kind === 'deleted') {
-      await this.followUpNow(this.privateError(views.fresh()))
+      await this.followUpNow(this.privateError(await views.fresh(fresh), fresh))
       return
     }
-    // The message the component is on: whether it is private does not change with edits.
-    const current = 'message' in this.interaction ? (this.interaction.message ?? undefined) : this.message
-    // Added to only while that message is the answer: any other answer, made elsewhere or by the app, may be a reply,
-    // which an edit would replace
-    if (this.answerIsMessage() && current?.flags?.has(MessageFlags.Ephemeral)) {
-      const added = views.added()
+    if (this.addsErrorToMessage()) {
+      const current = 'message' in this.interaction ? this.interaction.message! : this.message!
+      // In the message's own form, which an edit can't change back
+      const added = await views.added()
       const appended = this.appendError(current, added.view)
       if (this.fits(appended)) {
         if (added.dropped) this.warnFilesDropped(added.dropped)
@@ -1925,7 +1984,7 @@ export class InteractionResponse implements ResponseState {
     await this.restore()
     // A pick this state deferred, and since edited by nothing, not even a restore, still shows in its menu
     if (this.phase === 'deferred' && this.answerIsMessage() && this.interaction.isAnySelectMenu()) await this.resetDeferredPick()
-    await this.followUpNow(this.privateError(views.fresh()))
+    await this.followUpNow(this.privateError(await views.fresh(fresh), fresh))
   }
 
   /**
